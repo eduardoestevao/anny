@@ -44,7 +44,7 @@ class TestMeasurementRegressor(unittest.TestCase):
             gender=0.0, height=0.7, weight=0.6, muscle=0.4
         )
 
-        pk_fit, lc_fit, m_fit = self.regressor(
+        pk_fit, lc_fit, m_fit, report = self.regressor(
             target_measurements=target_m,
             initial_phenotype_kwargs={'gender': 0.0},
             excluded_phenotypes=['gender'],
@@ -120,7 +120,7 @@ class TestMeasurementRegressor(unittest.TestCase):
         }
         initial_gender = torch.tensor([0.0, 1.0, 0.0])
 
-        pk_fit, lc_fit, m_fit = regressor(
+        pk_fit, lc_fit, m_fit, report = regressor(
             target_measurements=batched_targets,
             initial_phenotype_kwargs={'gender': initial_gender},
             excluded_phenotypes=['gender'],
@@ -148,6 +148,70 @@ class TestMeasurementRegressor(unittest.TestCase):
 
         self.assertEqual(M_base.shape, (2, 3))  # [B, M]
         self.assertEqual(J.shape, (2, 3, 3))  # [B, M, D]
+
+
+    def test_report_quality(self):
+        """FitReport should correctly assess quality."""
+        target_m, _ = self._generate_target(gender=0.0, height=0.6, weight=0.5)
+        pk_fit, lc_fit, m_fit, report = self.regressor(
+            target_measurements=target_m,
+            initial_phenotype_kwargs={'gender': 0.0},
+            excluded_phenotypes=['gender'],
+        )
+        self.assertEqual(report.quality, 'excellent')
+        self.assertLess(report.max_abs_error_cm, 1.0)
+        self.assertIsInstance(report.summary(), str)
+
+    def test_weight_kg_constraint(self):
+        """Passing weight_kg should improve mass accuracy."""
+        target_m, target_pk = self._generate_target(gender=0.0, height=0.6, weight=0.7)
+
+        # Compute target mass
+        with torch.no_grad():
+            out = self.model(phenotype_kwargs=target_pk)
+        target_mass = self.anthro.mass(out['rest_vertices'])  # [1]
+
+        pk_fit, lc_fit, m_fit, report = self.regressor(
+            target_measurements=target_m,
+            initial_phenotype_kwargs={'gender': 0.0},
+            excluded_phenotypes=['gender'],
+            weight_kg=target_mass,
+        )
+
+        # Fitted mass should be close to target
+        with torch.no_grad():
+            out_fit = self.model(phenotype_kwargs=pk_fit, local_changes_kwargs=lc_fit)
+        fitted_mass = self.anthro.mass(out_fit['rest_vertices']).item()
+        target_mass_val = target_mass.item()
+        self.assertAlmostEqual(fitted_mass, target_mass_val, delta=2.0,
+                               msg=f"Mass: target={target_mass_val:.1f}kg, fitted={fitted_mass:.1f}kg")
+
+    def test_age_years_mapping(self):
+        """age_years should map to Anny age parameter and be excluded."""
+        from anny.measurement_regressor import age_years_to_anny
+
+        # Test known mappings
+        ages = torch.tensor([0.0, 2.0, 8.0, 25.0, 80.0])
+        anny_ages = age_years_to_anny(ages)
+        self.assertAlmostEqual(anny_ages[0].item(), 0.0, places=2)    # newborn → 0
+        self.assertAlmostEqual(anny_ages[1].item(), 0.25, places=2)   # 2y → 0.25
+        self.assertAlmostEqual(anny_ages[2].item(), 0.50, places=2)   # 8y → 0.50
+        self.assertAlmostEqual(anny_ages[3].item(), 0.75, places=2)   # 25y → 0.75
+        self.assertAlmostEqual(anny_ages[4].item(), 1.0, places=2)    # 80y → 1.0
+
+    def test_age_years_passed_to_regressor(self):
+        """Passing age_years should fix the age parameter."""
+        target_m, _ = self._generate_target(gender=0.0, height=0.6)
+        pk_fit, lc_fit, m_fit, report = self.regressor(
+            target_measurements=target_m,
+            initial_phenotype_kwargs={'gender': 0.0},
+            excluded_phenotypes=['gender'],
+            age_years=torch.tensor([30.0]),
+        )
+        # Age should be fixed (mapped from 30 years → ~0.78)
+        from anny.measurement_regressor import age_years_to_anny
+        expected_age = age_years_to_anny(torch.tensor([30.0])).item()
+        self.assertAlmostEqual(pk_fit['age'].item(), expected_age, places=2)
 
 
 if __name__ == '__main__':

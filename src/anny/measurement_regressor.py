@@ -2,11 +2,107 @@
 # Copyright (C) 2025 NAVER Corp.
 # Apache License, Version 2.0
 
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import torch
 
 from anny.anthropometry import Anthropometry
+
+
+# Mapping from real-world age (years) to Anny age parameter [0, 1].
+# Anny anchors: newborn=-1/3, baby=0, child=1/3, young=2/3, old=1
+# Approximate: 0y→-0.33, 2y→0, 8y→0.33, 25y→0.67, 80y→1.0
+_AGE_YEARS = torch.tensor([0.0, 2.0, 8.0, 25.0, 80.0])
+_AGE_ANNY  = torch.tensor([-1/3, 0.0, 1/3, 2/3, 1.0])
+
+
+def age_years_to_anny(age_years: torch.Tensor) -> torch.Tensor:
+    """Convert real-world age in years to Anny age parameter.
+
+    Uses piecewise linear interpolation between known anchor points.
+    Clamps to valid range.
+    """
+    age_years = torch.clamp(age_years.float(), 0.0, 90.0)
+    idx = torch.searchsorted(_AGE_YEARS, age_years).clamp(1, len(_AGE_YEARS) - 1)
+    lo_y, hi_y = _AGE_YEARS[idx - 1], _AGE_YEARS[idx]
+    lo_a, hi_a = _AGE_ANNY[idx - 1], _AGE_ANNY[idx]
+    alpha = (age_years - lo_y) / (hi_y - lo_y)
+    anny_age = lo_a + alpha * (hi_a - lo_a)
+    # Map to [0, 1] range expected by phenotype system
+    # Anny internally uses anchors starting at -1/3, but the user-facing param is [0, 1]
+    # linspace(-1/3, 1, 5) maps to user values linspace(0, 1, 5) = [0, 0.25, 0.5, 0.75, 1.0]
+    # So anny_val=-1/3 → user=0, anny_val=0 → user=0.25, anny_val=1/3 → user=0.5, etc.
+    user_age = (anny_age + 1/3) / (1 + 1/3)  # map [-1/3, 1] → [0, 1]
+    return user_age.clamp(0.0, 1.0)
+
+
+@dataclass
+class FitReport:
+    """Validation report for a measurement fitting result."""
+
+    target: Dict[str, torch.Tensor]
+    fitted: Dict[str, torch.Tensor]
+    errors_m: Dict[str, torch.Tensor] = field(init=False)
+    errors_cm: Dict[str, torch.Tensor] = field(init=False)
+    errors_pct: Dict[str, torch.Tensor] = field(init=False)
+    mean_abs_error_cm: float = field(init=False)
+    max_abs_error_cm: float = field(init=False)
+    quality: str = field(init=False)  # 'excellent', 'good', 'fair', 'poor'
+    warnings: List[str] = field(init=False)
+
+    def __post_init__(self):
+        self.errors_m = {}
+        self.errors_cm = {}
+        self.errors_pct = {}
+        self.warnings = []
+
+        all_abs_errors_cm = []
+        for name in self.target:
+            t = self.target[name]
+            f = self.fitted[name]
+            err = (f - t).abs()
+            self.errors_m[name] = err
+            self.errors_cm[name] = err * 100
+            # Percentage error (avoid div by zero)
+            self.errors_pct[name] = torch.where(
+                t.abs() > 1e-6, err / t.abs() * 100, torch.zeros_like(err)
+            )
+            all_abs_errors_cm.append(self.errors_cm[name])
+
+            # Flag problematic measurements (>3cm or >5%)
+            max_err_cm = self.errors_cm[name].max().item()
+            max_err_pct = self.errors_pct[name].max().item()
+            if max_err_cm > 3.0:
+                self.warnings.append(f"{name}: max error {max_err_cm:.1f}cm ({max_err_pct:.1f}%)")
+
+        all_errors = torch.cat(all_abs_errors_cm)
+        self.mean_abs_error_cm = all_errors.mean().item()
+        self.max_abs_error_cm = all_errors.max().item()
+
+        if self.max_abs_error_cm < 1.0:
+            self.quality = 'excellent'
+        elif self.max_abs_error_cm < 3.0:
+            self.quality = 'good'
+        elif self.max_abs_error_cm < 5.0:
+            self.quality = 'fair'
+        else:
+            self.quality = 'poor'
+
+    def summary(self) -> str:
+        lines = [f"Fit quality: {self.quality} (mean={self.mean_abs_error_cm:.2f}cm, max={self.max_abs_error_cm:.2f}cm)"]
+        for name in self.target:
+            t_cm = self.target[name].mean().item() * 100
+            f_cm = self.fitted[name].mean().item() * 100
+            e_cm = self.errors_cm[name].mean().item()
+            e_pct = self.errors_pct[name].mean().item()
+            flag = " !!!" if e_cm > 3.0 else ""
+            lines.append(f"  {name:25s}: target={t_cm:6.1f}cm  fitted={f_cm:6.1f}cm  err={e_cm:5.2f}cm ({e_pct:4.1f}%){flag}")
+        if self.warnings:
+            lines.append("Warnings:")
+            for w in self.warnings:
+                lines.append(f"  - {w}")
+        return "\n".join(lines)
 
 
 class MeasurementRegressor:
@@ -17,6 +113,11 @@ class MeasurementRegressor:
       2. Fine: optimize measure-* local_changes for per-measurement tuning
 
     Both stages use finite-difference Jacobians and least-squares updates.
+
+    Supports additional constraints:
+      - weight_kg: target body weight in kg (uses Anthropometry.mass)
+      - age_years: real-world age in years (mapped to Anny age parameter)
+      - gender: 0.0=male, 1.0=female (set as fixed phenotype)
     """
 
     # Circumference measurements (computed from rest_vertices)
@@ -79,6 +180,8 @@ class MeasurementRegressor:
         for name in measurement_names:
             if name == 'height':
                 values.append(self.anthropometry.height(rest_vertices))
+            elif name == 'mass':
+                values.append(self.anthropometry.mass(rest_vertices))
             elif name in self.LENGTH_NAMES:
                 fn = getattr(self.anthropometry, name)
                 values.append(fn(rest_bone_heads))
@@ -147,7 +250,9 @@ class MeasurementRegressor:
         max_delta_phenotype: float = 0.15,
         max_delta_local: float = 0.3,
         optimize_local_changes: bool = True,
-    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Dict[str, torch.Tensor]]:
+        weight_kg: Optional[torch.Tensor] = None,
+        age_years: Optional[torch.Tensor] = None,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, torch.Tensor], Dict[str, torch.Tensor], FitReport]:
         """Fit phenotype + local_changes to match target measurements.
 
         Args:
@@ -157,21 +262,40 @@ class MeasurementRegressor:
             max_delta_phenotype: Max update per iteration for phenotype params.
             max_delta_local: Max update per iteration for local_changes.
             optimize_local_changes: Whether to run stage 2 (local_changes).
+            weight_kg: Optional [B] body weight in kg. Added as 'mass' constraint.
+            age_years: Optional [B] age in years. Mapped to Anny age and fixed.
 
         Returns:
             phenotype_kwargs: Dict of fitted phenotype parameters.
             local_changes_kwargs: Dict of fitted local change parameters.
             final_measurements: Dict of achieved measurement values.
+            report: FitReport with per-measurement errors and quality assessment.
         """
-        initial_phenotype_kwargs = initial_phenotype_kwargs or {}
-        excluded_phenotypes = excluded_phenotypes or []
+        initial_phenotype_kwargs = dict(initial_phenotype_kwargs or {})
+        excluded_phenotypes = list(excluded_phenotypes or [])
 
-        measurement_names = list(target_measurements.keys())
-        batch_size = next(iter(target_measurements.values())).shape[0]
+        # Handle age: map to Anny parameter and fix it
+        if age_years is not None:
+            anny_age = age_years_to_anny(age_years)
+            initial_phenotype_kwargs['age'] = anny_age
+            if 'age' not in excluded_phenotypes:
+                excluded_phenotypes.append('age')
+
+        # Handle weight: add mass as a measurement target
+        # Anny computes mass = volume * 980 kg/m³
+        augmented_targets = dict(target_measurements)
+        if weight_kg is not None:
+            augmented_targets['mass'] = weight_kg.to(dtype=torch.float32)
+            # Mass has different scale (~60kg vs ~0.8m), weight it to normalize
+            if 'mass' not in self.measurement_weights:
+                self.measurement_weights['mass'] = 0.02  # ~1/50 to normalize scale
+
+        measurement_names = list(augmented_targets.keys())
+        batch_size = next(iter(augmented_targets.values())).shape[0]
 
         # Target vector [B, M]
         M_target = torch.stack(
-            [target_measurements[n] for n in measurement_names], dim=-1
+            [augmented_targets[n] for n in measurement_names], dim=-1
         ).to(dtype=self.dtype, device=self.device)
 
         # Measurement weight diagonal
@@ -225,10 +349,10 @@ class MeasurementRegressor:
                     break
 
                 # Weighted least squares: W * J * delta = W * residual
-                J_w = J * w.unsqueeze(0).unsqueeze(-1)  # [B, M, D] * [1, M, 1]
-                r_w = residual * w.unsqueeze(0)  # [B, M]
+                J_w = J * w.unsqueeze(0).unsqueeze(-1)
+                r_w = residual * w.unsqueeze(0)
 
-                delta = torch.linalg.lstsq(J_w, r_w).solution  # [B, D]
+                delta = torch.linalg.lstsq(J_w, r_w).solution
                 delta = torch.nan_to_num(delta, nan=0.0)
                 delta = torch.clamp(delta, -max_delta_phenotype, max_delta_phenotype)
 
@@ -241,7 +365,6 @@ class MeasurementRegressor:
         optim_local_keys = self.measure_local_labels if optimize_local_changes else []
 
         if optim_local_keys:
-            # Check if we even need local refinement
             M_check = self._compute_measurements(
                 phenotype_kwargs, local_changes_kwargs, measurement_names,
             )
@@ -263,7 +386,6 @@ class MeasurementRegressor:
                     if self.verbose:
                         print(f"  Local iter {it}: mean abs error = {mean_err*100:.2f} cm")
 
-                    # Track best state to avoid degradation
                     if mean_err < best_err:
                         best_err = mean_err
                         best_lc = {k: v.clone() for k, v in local_changes_kwargs.items()}
@@ -291,12 +413,23 @@ class MeasurementRegressor:
                 if final_err > best_err:
                     local_changes_kwargs = best_lc
 
-        # Final measurements
+        # Final measurements (only the original targets, not augmented)
+        original_names = list(target_measurements.keys())
         M_final = self._compute_measurements(
-            phenotype_kwargs, local_changes_kwargs, measurement_names
+            phenotype_kwargs, local_changes_kwargs, original_names
         )
         final_measurements = {
-            name: M_final[:, i] for i, name in enumerate(measurement_names)
+            name: M_final[:, i] for i, name in enumerate(original_names)
         }
 
-        return phenotype_kwargs, local_changes_kwargs, final_measurements
+        # Validation report
+        report = FitReport(
+            target={k: v.to(self.dtype) for k, v in target_measurements.items()},
+            fitted=final_measurements,
+        )
+
+        if self.verbose:
+            print()
+            print(report.summary())
+
+        return phenotype_kwargs, local_changes_kwargs, final_measurements, report
